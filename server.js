@@ -5,25 +5,38 @@ const url = require("url");
 const PORT = process.env.PORT || 3000;
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "";
 const APP_SECRET = process.env.APP_SECRET || "";
+const ONLINESIM_API_KEY = process.env.ONLINESIM_API_KEY || "";
 
 let messages = [];
 
+// إرسال JSON
 function sendJSON(res, status, data) {
     res.writeHead(status, {
         "Content-Type": "application/json; charset=utf-8",
         "Access-Control-Allow-Origin": "*"
     });
+
     res.end(JSON.stringify(data));
 }
 
-// الاتصال بمزود OnlineSim
-function getOnlineSimStats(country) {
+// الاتصال بـ OnlineSim وجلب البيانات
+function onlineSimRequest(endpoint) {
     return new Promise((resolve, reject) => {
-        const apiUrl =
-            "https://onlinesim.io/api/getNumbersStats.php?country=" +
-            encodeURIComponent(country) + "&lang=en";
+        if (!ONLINESIM_API_KEY) {
+            return reject(new Error("API_KEY_NOT_CONFIGURED"));
+        }
 
-        https.get(apiUrl, response => {
+        const options = {
+            hostname: "onlinesim.io",
+            path: endpoint,
+            method: "GET",
+            headers: {
+                "Authorization": "Bearer " + ONLINESIM_API_KEY,
+                "Accept": "application/json"
+            }
+        };
+
+        const request = https.request(options, response => {
             let body = "";
 
             response.on("data", chunk => {
@@ -37,13 +50,38 @@ function getOnlineSimStats(country) {
                         data: JSON.parse(body)
                     });
                 } catch (error) {
-                    reject(error);
+                    reject(new Error("INVALID_ONLINESIM_RESPONSE"));
                 }
             });
-        }).on("error", reject);
+        });
+
+        request.on("error", reject);
+
+        request.setTimeout(10000, () => {
+            request.destroy(new Error("REQUEST_TIMEOUT"));
+        });
+
+        request.end();
     });
 }
 
+// إحصاءات الأرقام والأسعار
+function getOnlineSimStats(country) {
+    return onlineSimRequest(
+        "/api/getNumbersStats.php?country=" +
+        encodeURIComponent(country) +
+        "&lang=en"
+    );
+}
+
+// جلب رصيد OnlineSim
+function getOnlineSimBalance() {
+    return onlineSimRequest(
+        "/api/getBalance.php?lang=en"
+    );
+}
+
+// الخادم الرئيسي
 const server = http.createServer(async (req, res) => {
     const parsed = url.parse(req.url, true);
     const path = parsed.pathname;
@@ -62,6 +100,43 @@ const server = http.createServer(async (req, res) => {
             ok: true,
             service: "World Numbers API"
         });
+    }
+
+    // عرض رصيد OnlineSim
+    if (req.method === "GET" && path === "/api/balance") {
+
+        if (!APP_SECRET ||
+            req.headers.authorization !== "Bearer " + APP_SECRET) {
+            return sendJSON(res, 401, {
+                error: "Unauthorized"
+            });
+        }
+
+        if (!ONLINESIM_API_KEY) {
+            return sendJSON(res, 500, {
+                error: "API_KEY_NOT_CONFIGURED"
+            });
+        }
+
+        try {
+            const result = await getOnlineSimBalance();
+
+            if (result.status < 200 || result.status >= 300) {
+                return sendJSON(res, 502, {
+                    error: "ONLINESIM_ERROR",
+                    details: result.data
+                });
+            }
+
+            return sendJSON(res, 200, result.data);
+
+        } catch (error) {
+            return sendJSON(res, 502, {
+                error: error.message === "API_KEY_NOT_CONFIGURED"
+                    ? "API_KEY_NOT_CONFIGURED"
+                    : "ONLINESIM_UNAVAILABLE"
+            });
+        }
     }
 
     // عرض إحصاءات الأرقام والأسعار
@@ -137,6 +212,7 @@ const server = http.createServer(async (req, res) => {
 
     // عرض الرسائل
     if (req.method === "GET" && path === "/messages") {
+
         if (!APP_SECRET ||
             req.headers.authorization !== "Bearer " + APP_SECRET) {
 
@@ -154,6 +230,9 @@ const server = http.createServer(async (req, res) => {
     });
 });
 
+// تشغيل الخادم
 server.listen(PORT, "0.0.0.0", () => {
-    console.log("World Numbers Server is running on port " + PORT);
+    console.log(
+        "World Numbers Server is running on port " + PORT
+    );
 });
